@@ -577,3 +577,100 @@ describe('archive-triggered worktree cleanup', () => {
     await access(f.worktree.path)
   })
 })
+
+/** Remove one stored Session log without going through the Workspace registry, leaving the registry's state alone. */
+async function deleteStored(f: Fixture, id: SessionId): Promise<void> {
+  const reservation = await f.ctx.sessionPersistence.reserveDeletion(id)
+  try {
+    await reservation.delete()
+  } finally {
+    await reservation.release()
+  }
+}
+
+/** Dispatch the deletion stop and announcement around one stored Session, as a permanent deletion does. */
+async function announceDeletion(f: Fixture, id: SessionId): Promise<void> {
+  await f.ctx.parallel('workspace/session-stop', { sessionIds: [id], reason: 'delete' })
+  await deleteStored(f, id)
+  await f.ctx.parallel('workspace/session-deleted', { sessionIds: [id] })
+}
+
+describe('permanent deletion worktree cleanup', () => {
+  it('removes the clean checkout a cold creator made when the Session is permanently deleted', async () => {
+    const f = await fixture()
+    const owner = await coldCreator(f, 'deleted-owner')
+    const head = await git(f.root, 'rev-parse', owner.worktree.branch)
+
+    await announceDeletion(f, owner.session.id)
+
+    await expect(access(owner.worktree.path)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await git(f.root, 'rev-parse', owner.worktree.branch)).toBe(head)
+  })
+
+  it('captures a live creator at stop and removes its checkout after the Session is deleted', async () => {
+    const f = await fixture()
+    const owner = await detachable(f, 'live-deleted', { cwd: f.root })
+    const agent = agentFor(f.ctx, owner.session)
+    const registration = registerTestAgent(f.ctx, agent)
+    await registration
+    const worktree = await f.ctx.worktrees.create(agent, { name: 'live-deleted' })
+    await registration()
+    await f.ctx.parallel('workspace/session-stop', { sessionIds: [owner.session.id], reason: 'delete' })
+    await owner.detach()
+    await deleteStored(f, owner.session.id)
+
+    await f.ctx.parallel('workspace/session-deleted', { sessionIds: [owner.session.id] })
+
+    await expect(access(worktree.path)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('retains a checkout another unarchived Session still works in', async () => {
+    const f = await fixture()
+    const owner = await coldCreator(f, 'deleted-with-borrower')
+    const borrower = await detachable(f, 'borrower', { cwd: owner.worktree.path })
+    await borrower.detach()
+
+    await announceDeletion(f, owner.session.id)
+
+    expect(removeCheckout).not.toHaveBeenCalled()
+    await access(owner.worktree.path)
+  })
+
+  it('retains the checkout while retainOnArchive is on', async () => {
+    const f = await fixture({ retainOnArchive: true })
+    const owner = await coldCreator(f, 'deleted-retained')
+
+    await announceDeletion(f, owner.session.id)
+
+    expect(removeCheckout).not.toHaveBeenCalled()
+    await access(owner.worktree.path)
+  })
+
+  it('logs a failed removal without rejecting the deletion event', async () => {
+    const f = await fixture()
+    const owner = await coldCreator(f, 'deleted-failure')
+    const warning = vi.spyOn(f.ctx.logger, 'warn').mockImplementation(() => {})
+    await f.ctx.parallel('workspace/session-stop', { sessionIds: [owner.session.id], reason: 'delete' })
+    await deleteStored(f, owner.session.id)
+    removeCheckout.mockRejectedValue(new Error('checkout removal denied'))
+
+    await f.ctx.parallel('workspace/session-deleted', { sessionIds: [owner.session.id] })
+
+    expect(warning).toHaveBeenCalledWith(
+      'Session %s deleted; cleanup of its worktree %s failed and its branch was retained: %s',
+      owner.session.id, owner.worktree.path, expect.any(Error),
+    )
+    await access(owner.worktree.path)
+  })
+
+  it('removes a cold creator\'s checkout through the Workspace permanent deletion', async () => {
+    const f = await fixture()
+    const owner = await coldCreator(f, 'registry-deleted')
+
+    await f.ctx.workspaceRegistry.deleteSession(owner.session.id)
+
+    await vi.waitFor(async () => {
+      await expect(access(owner.worktree.path)).rejects.toMatchObject({ code: 'ENOENT' })
+    }, { timeout: 5_000 })
+  })
+})

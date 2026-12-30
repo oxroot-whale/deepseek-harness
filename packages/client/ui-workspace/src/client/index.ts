@@ -33,8 +33,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 // Type-only: pulls the useSessionStatus root standard-hook merge.
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import {
-  type ArchiveSessionInjected, type DirectoryFlowSlotName, type EditProjectDialogInjected, type ForkSessionInjected,
-  menuOpenStateFactory, type PinSessionInjected, type SessionArchiveConfirmInjected, type SessionArchiveConfirmRequest,
+  type ArchiveSessionInjected, type DeleteSessionInjected, type DirectoryFlowSlotName, type EditProjectDialogInjected,
+  type ForkSessionInjected, menuOpenStateFactory, type PinSessionInjected, type SessionArchiveConfirmInjected,
+  type SessionArchiveConfirmRequest, type SessionDeleteConfirmInjected, type SessionDeleteRequest,
   type RenameSessionInjected, type RowToast, type RowToastInjected, type RowToastState, type SessionRenameDialogInjected,
   type WorkspaceActionRequest, type SessionIdInjected, type WorkspaceBrowserInjected, type WorkspacePickerInjected,
 } from './contract/slots.ts'
@@ -45,6 +46,7 @@ import { createWorkspaceViewStore } from './stores.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
 import { derive } from './session-actions/derived.ts'
+import { SessionDeleteConfirmDialog } from './session-actions/DeleteSession.tsx'
 import { registerSessionMenus } from './session-actions/context-menus.tsx'
 import { PinSessionRowButton } from './session-actions/PinSession.tsx'
 import { SessionRenameDialog } from './session-actions/RenameSession.tsx'
@@ -218,6 +220,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   // its bound hook.
   const renameRequest = derive(shortcutControls.state, state => state.renameTarget)
   const archiveRequest = createSnapshotStore<SessionArchiveConfirmRequest | null>(null)
+  const deleteRequest = createSnapshotStore<SessionDeleteRequest | null>(null)
   const requestSessionRename = shortcutControls.rename
   const unarchiveSession = (sessionId: SessionId): void => {
     uiWorkspace.unarchiveSession(sessionId).catch((reason: unknown) => {
@@ -285,6 +288,19 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     stopAndArchiveSession: async (sessionId) => {
       await uiWorkspace.archiveSession(sessionId, { stopActivity: true })
       await archiveNotice(sessionId, 'stoppedAndArchived')
+    },
+  })
+  const requestSessionDelete: DeleteSessionInjected['requestSessionDelete'] = (sessionId) => {
+    if (!ctx.remoteAccess.source('session', sessionId, 'workspace/deleteSession').getSnapshot()) return
+    const displayTitle = sessions.list.getSnapshot().byId[sessionId]?.displayTitle ?? sessionId
+    deleteRequest.set({ sessionId, displayTitle })
+  }
+  const deleteConfirmInjected = (): SessionDeleteConfirmInjected => ({
+    hooks: { deleteRequest },
+    settleSessionDelete: () => { deleteRequest.set(null) },
+    deleteSession: async (sessionId) => {
+      await uiWorkspace.deleteSession(sessionId)
+      notify({ kind: 'sessionDeleted' })
     },
   })
   const forkInjected = (): ForkSessionInjected => ({
@@ -455,6 +471,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   }, SessionMenu))
   registerSessionMenus(ctx, {
     ...pinInjected(), ...archiveInjected(), ...renameInjected(), ...forkInjected(), ...sessionIdInjected(),
+    requestSessionDelete,
     markSession,
   })
   ctx.slots.inject('sidebar.workspaces.session.row.action', function* () {
@@ -470,6 +487,9 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     yield ctx.slots.register({
       name: 'shell.overlay', id: 'workspace.session-archive', locale: NS, inject: archiveConfirmInjected,
     }, SessionArchiveConfirmDialog)
+    yield ctx.slots.register({
+      name: 'shell.overlay', id: 'workspace.session-delete', locale: NS, inject: deleteConfirmInjected,
+    }, SessionDeleteConfirmDialog)
     yield ctx.slots.register({
       name: 'shell.overlay', id: 'workspace.row-toast', inject: rowToastInjected,
       children: { 'workspace.toast': { kind: 'keyed', scope: 'root' } },

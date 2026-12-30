@@ -213,6 +213,13 @@ export interface ArchiveSessionOptions {
 export interface SessionStopRequest {
   /** The archived Session, or every member of a deletion set, root first. */
   readonly sessionIds: readonly SessionId[]
+  /**
+   * Why the Sessions are stopped: `archive` for an archive with
+   * `stopActivity`, or `delete` for a permanent deletion. A holder releases an
+   * owned Agent for `delete` so the deletion can take its write lock; an
+   * archive keeps its Agent for the Session to resume on demand.
+   */
+  readonly reason: 'archive' | 'delete'
 }
 
 /** The members of one permanent deletion that are gone. */
@@ -242,18 +249,19 @@ declare module '@deepseek-ai/cordis' {
       next: () => Promise<readonly SessionActivity[]>,
     ): Promise<readonly SessionActivity[]>
     /**
-     * Stop the work of Sessions and release their holders. Dispatched for the
-     * Session that an archive with `stopActivity` made durable, and for every
-     * member of a permanent deletion before any write lock is taken; a
-     * listener handles both the same way. Each provider stops its own
-     * families: cancelling a turn, disposing subagent descendants, killing
-     * owned jobs, or removing active schedules. A holder of an Agent for a
-     * Session disposes it, which closes the write handle, and an owner that
-     * needs a Session's log for later clean-up reads it now. An archive logs
-     * a rejection without undoing the archive and does not bound the wait; a
-     * deletion waits up to `deleteReleaseTimeoutMs`, logs a rejection, and
-     * fails when a holder is still open.
-     * @param request - the Sessions to stop.
+     * Stop the work of Sessions and release their holders. Dispatched with
+     * `reason: 'archive'` for the Session that an archive with `stopActivity`
+     * made durable, and with `reason: 'delete'` for every member of a
+     * permanent deletion before any write lock is taken. Each provider stops
+     * its own families: cancelling a turn, disposing subagent descendants,
+     * killing owned jobs, or removing active schedules. A holder of an Agent
+     * for a Session disposes it on `delete`, which closes the write handle; on
+     * `archive` the Agent stays available for the Session to resume on
+     * demand. An owner that needs a Session's log for later clean-up reads it
+     * now. An archive logs a rejection without undoing the archive and does
+     * not bound the wait; a deletion waits up to `deleteReleaseTimeoutMs`,
+     * logs a rejection, and fails when a holder is still open.
+     * @param request - the Sessions to stop and why.
      * @mode parallel
      */
     'workspace/session-stop'(request: SessionStopRequest): Promise<void> | void
@@ -859,7 +867,7 @@ export class WorkspaceRegistry extends Service {
    * its failures are logged whenever they settle.
    */
   private async stopDeletionSet(rootId: SessionId, sessionIds: readonly SessionId[]): Promise<void> {
-    const released = this.ctx.parallel('workspace/session-stop', { sessionIds }).then(() => true, (error: unknown) => {
+    const released = this.ctx.parallel('workspace/session-stop', { sessionIds, reason: 'delete' }).then(() => true, (error: unknown) => {
       this.logListenerFailures(error, `stopping deleted session(s) ${sessionIds.join(', ')} failed`)
       return true
     })
@@ -952,7 +960,7 @@ export class WorkspaceRegistry extends Service {
   /** Request every provider's stop; a failing provider is logged, never a reason to keep the session visible. */
   private async stopSessionActivity(sessionId: SessionId): Promise<void> {
     try {
-      await this.ctx.parallel('workspace/session-stop', { sessionIds: [sessionId] })
+      await this.ctx.parallel('workspace/session-stop', { sessionIds: [sessionId], reason: 'archive' })
     } catch (error: unknown) {
       this.logListenerFailures(error, `stopping session '${sessionId}' for archive failed`)
     }

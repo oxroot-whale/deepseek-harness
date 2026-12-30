@@ -542,7 +542,7 @@ it('stops the Host tasks of every stopped Session without a change notice', asyn
   const kept = await test.service.remoteCreate({ title: 'Kept', prompt: 'Prompt', timing: { kind: 'rrule', rrule: daily }, target: { kind: 'new' } })
   const activity = () => test.ctx.waterfall('workspace/session-activity', { sessionId: archived.session.id }, () => Promise.resolve([]))
   expect(await activity()).toEqual([{ kind: 'schedule', items: [{ id: stopped.id, label: 'Stopped' }] }])
-  await test.ctx.parallel('workspace/session-stop', { sessionIds: [archived.session.id, nested.session.id] })
+  await test.ctx.parallel('workspace/session-stop', { sessionIds: [archived.session.id, nested.session.id], reason: 'archive' })
   expect((await test.service.list({})).items.map(item => item.id)).toEqual([kept.id])
   expect(await activity()).toEqual([])
   // Notices are delivered in order, so a later notice to the editor proves the stop queued none.

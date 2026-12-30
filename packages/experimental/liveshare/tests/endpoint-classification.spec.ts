@@ -48,7 +48,11 @@ describe('owner-only namespaces', () => {
     // answers whether any path on the owner's machine is a directory, so a row classified as reader-* here
     // would hand that reach to every reader.
     expect(follow).toBe('reader-workspace-read')
-    expect(writes).toMatchObject({ 'workspace/updateEnvironment': 'owner-only', 'workspace/checkResources': 'owner-only' })
+    expect(writes).toMatchObject({
+      'workspace/updateEnvironment': 'owner-only',
+      'workspace/checkResources': 'owner-only',
+      'workspace/deleteSession': 'owner-only',
+    })
     for (const [endpoint, classOf] of Object.entries(writes)) expect(classOf, endpoint).toBe('owner-only')
   })
 })

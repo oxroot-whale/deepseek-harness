@@ -12,7 +12,13 @@ import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { RemoteError, type PeerId, type Principal, type RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import WorkspaceRegistry, {
   EnvironmentResourcesInvalidError, EnvironmentUnknownError, type Environment,
+  WorkspaceSessionDeleteFailedError,
+  WorkspaceSessionDeleteOriginError,
+  WorkspaceSessionDeleteUnsupportedError,
+  WorkspaceSessionReleaseTimeoutError,
+  WorkspaceUnknownSessionError,
 } from '@deepseek-ai/dsh-workspace'
+import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence'
 import type { EnvironmentId, WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import RemoteAccessService, { type RemoteAccessCondition, type RemoteAccessRole } from '@deepseek-ai/dsh-api-remote-access'
 import WorkspaceController from '../src/index.ts'
@@ -383,6 +389,72 @@ describe('WorkspaceController commands', () => {
     // Unpin is idempotent: an id that is not pinned is not an error.
     await expect(controller.unpinSession({ sessionId: session.id }))
       .resolves.toEqual({ pinnedSessionIds: [] })
+  })
+
+  it('deletes a Session through the registry and maps every expected refusal', async () => {
+    const { controller, ctx } = await harness()
+    const root = brandString<SessionId>('root')
+    const child = brandString<SessionId>('child')
+    const deleteSession = vi.spyOn(ctx.workspaceRegistry, 'deleteSession')
+
+    deleteSession.mockResolvedValueOnce([root, child])
+    await expect(controller.deleteSession({ sessionId: root })).resolves.toEqual({
+      deletedSessionIds: [root, child],
+    })
+    expect(deleteSession).toHaveBeenCalledWith(root)
+
+    const unknown = new WorkspaceUnknownSessionError(root, 'delete')
+    deleteSession.mockRejectedValueOnce(unknown)
+    await expect(controller.deleteSession({ sessionId: root })).rejects.toMatchObject({
+      code: 'session/not-found',
+      message: unknown.message,
+      details: { sessionId: root },
+      cause: unknown,
+    })
+
+    const origin = new WorkspaceSessionDeleteOriginError(root)
+    deleteSession.mockRejectedValueOnce(origin)
+    await expect(controller.deleteSession({ sessionId: root })).rejects.toMatchObject({
+      code: 'workspace/session-delete-origin',
+      details: { sessionId: root },
+      cause: origin,
+    })
+
+    const unsupported = new WorkspaceSessionDeleteUnsupportedError(root)
+    deleteSession.mockRejectedValueOnce(unsupported)
+    await expect(controller.deleteSession({ sessionId: root })).rejects.toMatchObject({
+      code: 'workspace/session-delete-unsupported',
+      details: { sessionId: root },
+      cause: unsupported,
+    })
+
+    const timeout = new WorkspaceSessionReleaseTimeoutError(root, [root, child], 3000)
+    deleteSession.mockRejectedValueOnce(timeout)
+    await expect(controller.deleteSession({ sessionId: root })).rejects.toMatchObject({
+      code: 'workspace/session-release-timeout',
+      details: { sessionId: root, sessionIds: [root, child], timeoutMs: 3000 },
+      cause: timeout,
+    })
+
+    const owned = new SessionAlreadyOwnedError(child)
+    deleteSession.mockRejectedValueOnce(owned)
+    await expect(controller.deleteSession({ sessionId: root })).rejects.toMatchObject({
+      code: 'workspace/session-owned',
+      details: { sessionId: child },
+      cause: owned,
+    })
+
+    const failed = new WorkspaceSessionDeleteFailedError(root, [root], new Error('history write failed'))
+    deleteSession.mockRejectedValueOnce(failed)
+    await expect(controller.deleteSession({ sessionId: root })).rejects.toMatchObject({
+      code: 'workspace/session-delete-failed',
+      details: { sessionId: root, remainingSessionIds: [root] },
+      cause: failed,
+    })
+
+    const unexpected = new Error('registry storage failed')
+    deleteSession.mockRejectedValueOnce(unexpected)
+    await expect(controller.deleteSession({ sessionId: root })).rejects.toBe(unexpected)
   })
 
   it('replaces the resources of the environment a Workspace owns', async () => {

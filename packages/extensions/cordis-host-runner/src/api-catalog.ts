@@ -4725,7 +4725,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
   {
     key: 'sessionProjectionCache',
     summary: 'The persisted projection cache service.',
-    description: 'The persisted projection cache service. Opens the `session_projcache` domain at init, checkpoints live sessions on a throttled write-behind (count/interval triggers from Config) plus three mandatory points — session creation, `turn/end`, and session disposal (the live-to-cold moment) — and serves the stored rows of a session id to the `sessionData` provider. Every durable write is fail-soft: failures log a warning and the cache self-heals on the next write.',
+    description: 'The persisted projection cache service. Opens the `session_projcache` domain at init, checkpoints live sessions on a throttled write-behind (count/interval triggers from Config) plus three mandatory points — session creation, `turn/end`, and session disposal (the live-to-cold moment) — and serves the stored rows of a session id to the `sessionData` provider. Every durable write is fail-soft: failures log a warning and the cache self-heals on the next write. Permanent Session deletion removes the record and refuses writes belonging to the deleted Session, including a disposal write that settles afterwards.',
     methods: [
       {
         signature: 'checkpointRowsFor(data: ReadonlySessionData): CheckpointRows | undefined',
@@ -6575,6 +6575,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the complete resulting pin set, most recently pinned first.',
       },
       {
+        signature: '@Remote(\'deleteSession\') deleteSession(request: WorkspaceDeleteSessionRequest): Promise<WorkspaceDeleteSessionValue>',
+        description: 'Permanently delete one Session together with its subagent and side-conversation descendants, removing their stored history and every registry reference. Refused without a write as `session/not-found` for an unknown root, `workspace/session-delete-origin` for a subagent whose creator still exists, `workspace/session-delete-unsupported` when session persistence cannot delete, `workspace/session-release-timeout` when the release wait elapses, or `workspace/session-owned` when another process holds a member\'s write lock; a failure after removal starts is `workspace/session-delete-failed` with the members that still exist.',
+        parameters: [{ name: 'request', description: 'Session identity to delete.' }],
+        returns: 'the deleted Session ids, root first.',
+      },
+      {
         signature: '@Remote({ mode: \'stream\' }) async *follow(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame>',
         description: 'Stream a complete Workspace baseline followed by ordered increments. A non-owner receives only the Workspaces and Sessions `allows()` admits. When a delivered Workspace is no longer admitted at its next change, the next change of its default environment, or the next order change, the stream sends a `replace` frame with the complete filtered state instead of a `remove`, because a Client never resurrects a removed Workspace; a `remove` frame reports a deletion and reaches only a Client that received that Workspace. A caller receives the default environments of the Workspaces delivered to it, in the baseline and in `replace` values, and an `environment` frame only for those it may still follow, so an environment changed after its Workspace was withdrawn from the caller is not sent; the owner is delivered every Workspace. The default environment of a Workspace this generation delivers for the first time precedes that Workspace\'s `upsert`, as stored when the Workspace change was committed. An `environmentRemoved` frame carries the id alone and reaches every caller, also one that never received the environment.',
         parameters: [{ name: 'signal', description: 'generation cancellation.' }],
@@ -6737,8 +6743,8 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
   },
   {
     key: 'worktrees',
-    summary: 'Creates retained Git worktrees under the mounted filesystem and sandbox providers, moves Sessions into and out of them, records each creation and entry in the Session log, and reclaims a clean, unreferenced checkout when the Session that created it is archived.',
-    description: 'Creates retained Git worktrees under the mounted filesystem and sandbox providers, moves Sessions into and out of them, records each creation and entry in the Session log, and reclaims a clean, unreferenced checkout when the Session that created it is archived. It also keeps the worktree a Session requests before it starts: the request is a log record, the worktree is created while the Session\'s first message waits or at its first step proposal, and a message waits again while that worktree is gone. A worktree is a directory on this machine, so the service refuses with `WORKTREE_HOST_UNSUPPORTED` a creation or entry while the Session\'s tool calls run on an execution host, and the selection of an execution host while the Session\'s directory is in a worktree its log records.',
+    summary: 'Creates retained Git worktrees under the mounted filesystem and sandbox providers, moves Sessions into and out of them, records each creation and entry in the Session log, and reclaims a clean, unreferenced checkout when the Session that created it is archived or permanently deleted.',
+    description: 'Creates retained Git worktrees under the mounted filesystem and sandbox providers, moves Sessions into and out of them, records each creation and entry in the Session log, and reclaims a clean, unreferenced checkout when the Session that created it is archived or permanently deleted. It also keeps the worktree a Session requests before it starts: the request is a log record, the worktree is created while the Session\'s first message waits or at its first step proposal, and a message waits again while that worktree is gone. A worktree is a directory on this machine, so the service refuses with `WORKTREE_HOST_UNSUPPORTED` a creation or entry while the Session\'s tool calls run on an execution host, and the selection of an execution host while the Session\'s directory is in a worktree its log records.',
     methods: [
       {
         signature: 'async create( agent: Agent, request: CreateWorktreeRequest = {}, signal?: AbortSignal, onPhase?: (phase: CreateWorktreePhase) => void, ): Promise<CreatedWorktree>',
@@ -7054,8 +7060,8 @@ export const EVENT_API: readonly EventApiEntry[] = [
     name: 'api-session/removed',
     mode: 'emit',
     signature: '\'api-session/removed\'(sessionId: SessionId): void',
-    summary: 'A Session left the live Host registry.',
-    description: 'A Session left the live Host registry.',
+    summary: 'A Session left the live Host registry or was permanently deleted.',
+    description: 'A Session left the live Host registry or was permanently deleted. Consumers drop the Session from their lists; a repeated id is idempotent, because a live disposal and a deletion can both announce it.',
     parameters: [{ name: 'sessionId', description: 'removed Session identity.' }],
   },
   {
@@ -7807,8 +7813,8 @@ export const EVENT_API: readonly EventApiEntry[] = [
     mode: 'parallel',
     signature: '\'workspace/session-stop\'(request: SessionStopRequest): Promise<void> | void',
     summary: 'Stop the work of Sessions and release their holders.',
-    description: 'Stop the work of Sessions and release their holders. Dispatched for the Session that an archive with `stopActivity` made durable, and for every member of a permanent deletion before any write lock is taken; a listener handles both the same way. Each provider stops its own families: cancelling a turn, disposing subagent descendants, killing owned jobs, or removing active schedules. A holder of an Agent for a Session disposes it, which closes the write handle, and an owner that needs a Session\'s log for later clean-up reads it now. An archive logs a rejection without undoing the archive and does not bound the wait; a deletion waits up to `deleteReleaseTimeoutMs`, logs a rejection, and fails when a holder is still open.',
-    parameters: [{ name: 'request', description: 'the Sessions to stop.' }],
+    description: 'Stop the work of Sessions and release their holders. Dispatched with `reason: \'archive\'` for the Session that an archive with `stopActivity` made durable, and with `reason: \'delete\'` for every member of a permanent deletion before any write lock is taken. Each provider stops its own families: cancelling a turn, disposing subagent descendants, killing owned jobs, or removing active schedules. A holder of an Agent for a Session disposes it on `delete`, which closes the write handle; on `archive` the Agent stays available for the Session to resume on demand. An owner that needs a Session\'s log for later clean-up reads it now. An archive logs a rejection without undoing the archive and does not bound the wait; a deletion waits up to `deleteReleaseTimeoutMs`, logs a rejection, and fails when a holder is still open.',
+    parameters: [{ name: 'request', description: 'the Sessions to stop and why.' }],
   },
   {
     name: 'workspace/session-unarchiving',
@@ -13192,7 +13198,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionStopRequest',
-    declaration: 'export interface SessionStopRequest {\n    readonly sessionIds: readonly SessionId[];\n}',
+    declaration: 'export interface SessionStopRequest {\n    readonly sessionIds: readonly SessionId[];\n    readonly reason: \'archive\' | \'delete\';\n}',
   },
   {
     name: 'SessionStoredStateRows',
@@ -14857,6 +14863,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'WorkspaceDeleteRequest',
     declaration: 'export interface WorkspaceDeleteRequest {\n    readonly workspaceId: WorkspaceId;\n}',
+  },
+  {
+    name: 'WorkspaceDeleteSessionRequest',
+    declaration: 'export interface WorkspaceDeleteSessionRequest {\n    readonly sessionId: SessionId;\n}',
+  },
+  {
+    name: 'WorkspaceDeleteSessionValue',
+    declaration: 'export interface WorkspaceDeleteSessionValue {\n    readonly deletedSessionIds: readonly SessionId[];\n}',
   },
   {
     name: 'WorkspaceDeleteValue',

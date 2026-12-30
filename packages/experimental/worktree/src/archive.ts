@@ -1,7 +1,8 @@
 /**
- * Archive-triggered reclamation of checkouts this service created. Installed by
- * the service constructor, as the job and Agent registries install their own
- * archive-admission families, so it holds for every Session the Workspace archives.
+ * Archive- and deletion-triggered reclamation of checkouts this service
+ * created. Installed by the service constructor, as the job and Agent
+ * registries install their own archive-admission families, so it holds for
+ * every Session the Workspace archives or permanently deletes.
  */
 import { sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -27,7 +28,7 @@ declare module '@deepseek-ai/cordis' {
 
 /** The service operations reclamation needs; kept narrow so the archive module never reaches Git directly. */
 export interface ReclamationHost {
-  /** Whether the deployment keeps every checkout on archive; read at each admission. */
+  /** Whether the deployment keeps every checkout on archive and permanent deletion; read at each admission. */
   retainOnArchive(): boolean
   /** Run `body` after every operation on `path` that was requested earlier, and before any requested later. */
   exclusiveCheckout<T>(path: string, body: () => Promise<T>): Promise<T>
@@ -64,6 +65,8 @@ export function within(root: string, path: string): boolean {
 export class WorktreeReclamation {
   private readonly attempts = new Map<SessionId, Attempt>()
   private readonly removing = new Map<string, Promise<void>>()
+  /** Own creations captured for Sessions stopped ahead of a permanent deletion. */
+  private readonly stopped = new Map<SessionId, readonly WorktreeCreation[]>()
   private readonly pending = new Set<Promise<unknown>>()
   private readonly lifetime = new AbortController()
   private revision = 0
@@ -90,7 +93,10 @@ export class WorktreeReclamation {
         return await next()
       })
     })
-    ctx.on('workspace/session-archived', ({ sessionId }) => { this.schedule(sessionId) })
+    ctx.on('workspace/session-archived', ({ sessionId }) => {
+      this.stopped.delete(sessionId)
+      this.schedule(sessionId)
+    })
     ctx.on('workspace/session-unarchiving', async ({ sessionId }) => {
       const attempt = this.attempts.get(sessionId)
       if (attempt === undefined) return
@@ -98,11 +104,16 @@ export class WorktreeReclamation {
       await attempt.done
       this.attempts.delete(sessionId)
     })
+    ctx.on('workspace/session-stop', async ({ sessionIds, reason }) => {
+      if (reason === 'delete') await this.capture(sessionIds)
+    })
+    ctx.on('workspace/session-deleted', async ({ sessionIds }) => { await this.removeDeleted(sessionIds) })
     ctx.effect(() => async () => {
       this.lifetime.abort(new Error('worktree reclamation stopped'))
       for (const attempt of this.attempts.values()) attempt.cancelled = true
       await Promise.allSettled(this.pending)
       this.attempts.clear()
+      this.stopped.clear()
     }, 'worktree: drain archive cleanup')
   }
 
@@ -174,15 +185,103 @@ export class WorktreeReclamation {
    * awaits it, so removals of one path never overlap.
    */
   private async remove(worktree: CreatedWorktree, attempt: Attempt): Promise<boolean> {
+    return await this.removeLocked(worktree, () => !attempt.cancelled)
+  }
+
+  /**
+   * Remove under the path lock; a second use check runs inside it, after
+   * competing operations settled.
+   */
+  private async removeLocked(worktree: CreatedWorktree, admitted: () => boolean): Promise<boolean> {
     const operation = this.host.exclusiveCheckout(worktree.path, async () => {
-      if (attempt.cancelled || !await this.unused(worktree, undefined)) return false
-      return await this.host.removeCheckout(worktree, this.lifetime.signal, () => !attempt.cancelled)
+      if (!admitted() || !await this.unused(worktree, undefined)) return false
+      return await this.host.removeCheckout(worktree, this.lifetime.signal, admitted)
     })
-    this.removing.set(worktree.path, operation.then(() => {}, () => {}))
+    const marker = operation.then(() => {}, () => {})
+    this.removing.set(worktree.path, marker)
     try {
       return await operation
     } finally {
-      this.removing.delete(worktree.path)
+      if (this.removing.get(worktree.path) === marker) this.removing.delete(worktree.path)
+    }
+  }
+
+  /**
+   * Remember the checkouts each stopped Session created itself while its log
+   * still exists; a permanent deletion announces only ids after removing the
+   * logs. A live Session is read synchronously before another stop listener
+   * disposes it; a cold Session is observed without attaching it. A Session
+   * whose state cannot be read is left without a capture, so its deletion
+   * leaves its checkouts untouched rather than guessing.
+   */
+  private async capture(sessionIds: readonly SessionId[]): Promise<void> {
+    const cold: SessionId[] = []
+    for (const id of sessionIds) {
+      const live = this.ctx.sessions.get(id)
+      if (live === undefined) cold.push(id)
+      else this.rememberStopped(id, ownedOf(this.projection.stateOf(live).created))
+    }
+    if (cold.length === 0) return
+    const task = Promise.all(cold.map(async (id) => {
+      try {
+        const live = this.ctx.sessions.get(id)
+        const creations = live === undefined
+          ? ownedOf((await this.projected(id)).worktree)
+          : ownedOf(this.projection.stateOf(live).created)
+        this.rememberStopped(id, creations)
+      } catch (error: unknown) {
+        if (this.lifetime.signal.aborted) return
+        this.stopped.delete(id)
+        this.ctx.logger.warn('worktree: could not read the worktrees of Session %s for deletion: %s', id, error)
+      }
+    }))
+    this.pending.add(task)
+    try {
+      await task
+    } finally {
+      this.pending.delete(task)
+    }
+  }
+
+  private rememberStopped(id: SessionId, creations: readonly WorktreeCreation[]): void {
+    if (creations.length === 0) this.stopped.delete(id)
+    else this.stopped.set(id, creations)
+  }
+
+  /**
+   * Remove the clean, unreferenced checkouts the permanently deleted Sessions
+   * created themselves. The deletion announcement follows removal from
+   * persistence and the registry, so the unused check sees those Sessions as
+   * gone; every removal rechecks under the path lock. Checkouts captured at
+   * stop are consumed once, and each failure is logged without rejecting the
+   * deletion event.
+   */
+  private async removeDeleted(sessionIds: readonly SessionId[]): Promise<void> {
+    const captures = sessionIds.map((id) => {
+      const creations = this.stopped.get(id)
+      this.stopped.delete(id)
+      return { id, creations }
+    })
+    if (this.host.retainOnArchive()) return
+    const task = Promise.all(captures.map(async ({ id, creations }) => {
+      if (creations === undefined) return
+      for (const creation of creations) {
+        try {
+          await this.removeLocked(creation.worktree, () => !this.lifetime.signal.aborted)
+        } catch (error: unknown) {
+          if (this.lifetime.signal.aborted) return
+          this.ctx.logger.warn(
+            'Session %s deleted; cleanup of its worktree %s failed and its branch was retained: %s',
+            id, creation.worktree.path, error,
+          )
+        }
+      }
+    }))
+    this.pending.add(task)
+    try {
+      await task
+    } finally {
+      this.pending.delete(task)
     }
   }
 

@@ -25,12 +25,13 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type {
   RowToast, RowToastState, SessionArchiveConfirmInjected, SessionArchiveConfirmRequest,
-  SessionRenameDialogInjected, SessionRenameTarget,
+  SessionDeleteConfirmInjected, SessionDeleteRequest, SessionRenameDialogInjected, SessionRenameTarget,
 } from '../src/client/contract/slots.ts'
 import {
   ArchiveSessionRowButton, SessionArchiveConfirmDialog,
 } from '../src/client/session-actions/ArchiveSession.tsx'
 import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
+import { SessionDeleteConfirmDialog } from '../src/client/session-actions/DeleteSession.tsx'
 import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
 import { createWorkspaceViewStore } from '../src/client/stores.ts'
@@ -162,6 +163,94 @@ describe('archive action', () => {
     fireEvent.click(screen.getByRole('button', { name: '取消归档' }))
     expect(archive.unarchiveSession).toHaveBeenCalledWith(sid('one'))
     expect(archive.archiveSession).toHaveBeenCalledOnce()
+  })
+})
+
+describe('SessionDeleteConfirmDialog', () => {
+  /** The dialog over a test-owned request source; settling clears the request the way apply does. */
+  function deleteDialog(deleteSession: SessionDeleteConfirmInjected['deleteSession']) {
+    const request = createSnapshotStore<SessionDeleteRequest | null>(null)
+    const settleSessionDelete = vi.fn(() => { request.set(null) })
+    render(
+      <SessionDeleteConfirmDialog
+        {...overlay}
+        useDeleteRequest={bindSnapshotSelector(request)}
+        settleSessionDelete={settleSessionDelete}
+        deleteSession={deleteSession}
+      />,
+    )
+    const ask = (sessionId: string, displayTitle: string): void => {
+      act(() => { request.set({ sessionId: sid(sessionId), displayTitle }) })
+    }
+    return { settleSessionDelete, ask }
+  }
+
+  it('renders nothing until a deletion is requested', () => {
+    deleteDialog(vi.fn(async () => {}))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('names what is permanently deleted, blocks closing while pending, and settles on success', async () => {
+    const pending = Promise.withResolvers<undefined>()
+    const deleteSession = vi.fn(() => pending.promise)
+    const { settleSessionDelete, ask } = deleteDialog(deleteSession)
+    ask('one', 'Project history')
+    const dialog = screen.getByRole('dialog', { name: '永久删除此会话？' })
+    expect(dialog.textContent).toContain('“Project history”及其子代理和侧边对话将被永久删除')
+    expect(dialog.textContent).toContain('普通分叉会话会保留')
+    fireEvent.click(screen.getByRole('button', { name: '永久删除' }))
+    expect(deleteSession).toHaveBeenCalledWith(sid('one'))
+    expect(screen.getByRole('status').textContent).toBe('正在删除…')
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(settleSessionDelete).not.toHaveBeenCalled()
+    await act(async () => { pending.resolve(undefined) })
+    expect(settleSessionDelete).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('keeps the row by cancelling and reports a failed deletion without closing', async () => {
+    const deleteSession = vi.fn<SessionDeleteConfirmInjected['deleteSession']>()
+      .mockRejectedValueOnce(new Error('storage failed'))
+    const { settleSessionDelete, ask } = deleteDialog(deleteSession)
+    ask('one', 'Project history')
+    fireEvent.click(screen.getByRole('button', { name: '永久删除' }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('删除失败，会话可能正在其他窗口中使用，请关闭后重试')
+    })
+    expect(settleSessionDelete).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(settleSessionDelete).toHaveBeenCalledOnce()
+    expect(deleteSession).toHaveBeenCalledOnce()
+  })
+
+  it('ignores Escape while the Host call is pending', async () => {
+    const pending = Promise.withResolvers<undefined>()
+    const deleteSession = vi.fn<SessionDeleteConfirmInjected['deleteSession']>()
+      .mockReturnValueOnce(pending.promise)
+    const { settleSessionDelete, ask } = deleteDialog(deleteSession)
+    ask('one', 'Project history')
+    fireEvent.click(screen.getByRole('button', { name: '永久删除' }))
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(settleSessionDelete).not.toHaveBeenCalled()
+    await act(async () => { pending.resolve(undefined) })
+    expect(settleSessionDelete).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('explains a backend that cannot delete sessions', async () => {
+    const unsupported = Object.assign(new Error('unsupported'), {
+      name: 'WorkspaceCommandError',
+      rpcError: { code: 'workspace/session-delete-unsupported', message: 'unsupported', details: {} },
+    })
+    const deleteSession = vi.fn<SessionDeleteConfirmInjected['deleteSession']>()
+      .mockRejectedValueOnce(unsupported)
+    const { settleSessionDelete, ask } = deleteDialog(deleteSession)
+    ask('one', 'Project history')
+    fireEvent.click(screen.getByRole('button', { name: '永久删除' }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('当前存储后端不支持删除会话')
+    })
+    expect(settleSessionDelete).not.toHaveBeenCalled()
   })
 })
 
@@ -548,6 +637,12 @@ describe('RowActionToast', () => {
     expect(screen.getByRole('alert').textContent).toBe(translate('toast.sessionIdCopied'))
     notify({ kind: 'sessionIdCopyFailed' })
     expect(screen.getByRole('alert').textContent).toBe(translate('toast.sessionIdCopyFailed'))
+  })
+
+  it.each([t, tEn])('reports a permanent deletion through the global toast', async (translate) => {
+    const { notify } = await toastSurface(undefined, translate)
+    notify({ kind: 'sessionDeleted' })
+    expect(screen.getByRole('alert').textContent).toBe(translate('toast.sessionDeleted'))
   })
 
   it.each([t, tEn])('replaces other notices with plain shortcut fork failures and only keeps the latest', async (translate) => {

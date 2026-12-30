@@ -18,7 +18,7 @@ The GUI offers a Delete item in the Session menu. Deletion is permanent and cove
 
 **Steps.** The registry checks the root and the backend and computes the deletion set. Then:
 
-1. `workspace/session-stop`, the archive stop event, is dispatched once with every member: providers stop the members' work, holders of live Agents drain their subagents and dispose them, and owners record what their clean-up needs, with a `deleteReleaseTimeoutMs` limit (default 3 seconds); a timeout throws `WorkspaceSessionReleaseTimeoutError`.
+1. `workspace/session-stop`, the shared stop event, is dispatched once with every member and `reason: 'delete'`: providers stop the members' work, holders of live Agents drain their subagents and dispose them, and owners record what their clean-up needs, with a `deleteReleaseTimeoutMs` limit (default 3 seconds); a timeout throws `WorkspaceSessionReleaseTimeoutError`. An archive with `stopActivity` dispatches the same event with `reason: 'archive'` and keeps its Agents available for the Session to resume.
 2. The registry takes a persistence deletion reservation (the cross-process write lock) for every member; a member another process still owns throws `SessionAlreadyOwnedError`. Either refusal ends the deletion without writing registry state.
 3. The reservations remove the stored history, descendants first; the JSONL backend renames the Session directory before removing it.
 4. After success or a removal failure, deleted members leave the header index, their Workspace accounts, and the archive and pin sets, and surviving members keep their registry state.
@@ -40,7 +40,7 @@ The GUI offers a Delete item in the Session menu. Deletion is permanent and cove
 
 **Block admission in memory.** A member set held in memory during the deletion would refuse forks and resumes in the release window, but it covers this process only and adds a second admission source next to the archive set. The window lasts a few seconds, so it is not worth the extra state.
 
-**Keep deletion off the archive stop event.** Deletion could dispose Agents without dispatching `workspace/session-stop`, so that a failed deletion keeps its reminders. A stop that also releases its holders is harmless for archive, since owners resume Agents on demand, and the Schedule stop sends no change notice, so a deleted Session notifies no other Session. A failed deletion loses its reminders, which the user chose to delete anyway.
+**Keep deletion off the archive stop event.** Deletion could dispose Agents without dispatching `workspace/session-stop`, so that a failed deletion keeps its reminders. Sharing the stop event keeps one release path, but releasing holders during an archive stop races the cancelled turn's log flush and drops the Agent that unarchiving resumes; the stop's `reason` lets only deletion release holders while archive stops keep them. The Schedule stop sends no change notice, so a deleted Session notifies no other Session. A failed deletion loses its reminders, which the user chose to delete anyway.
 
 **Probe the write lock before releasing.** A read-only probe cannot tell this process's own Agent from another process. Releasing the local holders first and then taking the real reservation tests ownership in one step.
 

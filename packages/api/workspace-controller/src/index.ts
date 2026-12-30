@@ -23,6 +23,8 @@ import type {
   WorkspaceCreateRequest,
   WorkspaceCreateValue,
   WorkspaceDeleteRequest,
+  WorkspaceDeleteSessionRequest,
+  WorkspaceDeleteSessionValue,
   WorkspaceDeleteValue,
   WorkspaceFollowFrame,
   WorkspaceId,
@@ -240,6 +242,24 @@ export class WorkspaceController extends TypertRemoteService {
   @Remote('unpinSession')
   unpinSession(request: WorkspaceUnpinSessionRequest): Promise<WorkspacePinValue> {
     return this.commands.unpinSession(request)
+  }
+
+  /**
+   * Permanently delete one Session together with its subagent and
+   * side-conversation descendants, removing their stored history and every
+   * registry reference. Refused without a write as `session/not-found` for an
+   * unknown root, `workspace/session-delete-origin` for a subagent whose
+   * creator still exists, `workspace/session-delete-unsupported` when session
+   * persistence cannot delete, `workspace/session-release-timeout` when the
+   * release wait elapses, or `workspace/session-owned` when another process
+   * holds a member's write lock; a failure after removal starts is
+   * `workspace/session-delete-failed` with the members that still exist.
+   * @param request - Session identity to delete.
+   * @returns the deleted Session ids, root first.
+   */
+  @Remote('deleteSession')
+  deleteSession(request: WorkspaceDeleteSessionRequest): Promise<WorkspaceDeleteSessionValue> {
+    return this.commands.deleteSession(request)
   }
 
   /**

@@ -21,6 +21,8 @@ import type {
   WorkspaceCreateRequest,
   WorkspaceCreateValue,
   WorkspaceDeleteRequest,
+  WorkspaceDeleteSessionRequest,
+  WorkspaceDeleteSessionValue,
   WorkspaceDeleteValue,
   WorkspaceFollowFrame,
   WorkspaceId,
@@ -128,6 +130,9 @@ export const workspaceWorld: RemoteTable = {
     }),
     'workspace/checkResources': (_request: EnvironmentResourcesCheckRequest): RemoteResult<EnvironmentResourcesCheckValue> => ok({ unavailable: [] }),
     'workspace/delete': (_request: WorkspaceDeleteRequest): RemoteResult<WorkspaceDeleteValue> => ok({ deleted: true }),
+    'workspace/deleteSession': (request: WorkspaceDeleteSessionRequest): RemoteResult<WorkspaceDeleteSessionValue> => ok({
+      deletedSessionIds: [request.sessionId],
+    }),
     'workspace/insertBefore': (request: WorkspaceInsertBeforeRequest): RemoteResult<WorkspaceOrderValue> => ok({ workspaceIds: [request.workspaceId] }),
     'workspace/insertSessionBefore': (request: WorkspaceInsertSessionBeforeRequest): RemoteResult<WorkspaceValue> => ok({
       workspace: workspace(String(request.workspaceId), { sessionIds: [request.sessionId] }),

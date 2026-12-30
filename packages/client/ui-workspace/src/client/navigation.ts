@@ -108,6 +108,13 @@ export interface UiWorkspace {
    */
   unarchiveSession(sessionId: SessionId): Promise<void>
   /**
+   * Permanently delete a Session with its subagent and side-conversation
+   * descendants, clearing the current selection when it was deleted.
+   * @param sessionId - Session to delete.
+   * @returns every deleted Session id, root first.
+   */
+  deleteSession(sessionId: SessionId): Promise<readonly SessionId[]>
+  /**
    * Pin a Session on the Host, then lead it in its accounts' saved orders
    * (its Workspace group or Ungrouped, and the flat list). The order write
    * reads the memberships current at completion, so reorders that landed
@@ -465,6 +472,13 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   async unarchiveSession(sessionId: SessionId): Promise<void> {
     await this.workspaces.unarchiveSession(sessionId)
+  }
+
+  async deleteSession(sessionId: SessionId): Promise<readonly SessionId[]> {
+    const deleted = await this.workspaces.deleteSession(sessionId)
+    const current = this.mainReference?.sessionId
+    if (current !== undefined && deleted.includes(current)) this.clearMain()
+    return deleted
   }
 
   async archiveAllSessions(workspaceId: WorkspaceId): Promise<readonly SessionId[]> {

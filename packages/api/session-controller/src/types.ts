@@ -661,7 +661,9 @@ declare module '@deepseek-ai/cordis' {
      */
     'api-session/added'(summary: SessionSummary): void
     /**
-     * A Session left the live Host registry.
+     * A Session left the live Host registry or was permanently deleted.
+     * Consumers drop the Session from their lists; a repeated id is
+     * idempotent, because a live disposal and a deletion can both announce it.
      * @mode emit
      * @param sessionId - removed Session identity.
      */

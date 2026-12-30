@@ -375,6 +375,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'sessionId', description: 'Session to unarchive.' }],
       },
       {
+        signature: 'deleteSession(sessionId: SessionId): Promise<readonly SessionId[]>',
+        description: 'Permanently delete a Session with its subagent and side-conversation descendants, clearing the current selection when it was deleted.',
+        parameters: [{ name: 'sessionId', description: 'Session to delete.' }],
+        returns: 'every deleted Session id, root first.',
+      },
+      {
         signature: 'pickDirectory(): Promise<string | null>',
         description: 'Open the Host-native directory picker.',
         parameters: [],
@@ -426,6 +432,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         signature: 'unarchiveSession(sessionId: SessionId): Promise<void>',
         description: 'Unarchive a Session from the archived Session list.',
         parameters: [{ name: 'sessionId', description: 'Session to unarchive.' }],
+      },
+      {
+        signature: 'deleteSession(sessionId: SessionId): Promise<readonly SessionId[]>',
+        description: 'Permanently delete a Session with its subagent and side-conversation descendants, removing their stored history and Workspace references.',
+        parameters: [{ name: 'sessionId', description: 'Session to delete.' }],
+        returns: 'every deleted Session id, root first.',
+        throws: ['{WorkspaceCommandError} when the Host refuses; `rpcError.code` is the stable refusal (`session/not-found`, the `workspace/session-*` deletion codes, or a folded carrier failure).'],
       },
       {
         signature: 'insertSessionBefore( workspaceId: WorkspaceId, sessionId: SessionId, beforeSessionId?: SessionId, ): Promise<WorkspaceView>',

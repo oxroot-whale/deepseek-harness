@@ -2192,7 +2192,7 @@ describe('continuable child ownership', () => {
         expect(await proposed()).toEqual({ kind: 'enter', messages: [] })
       }
       const cancel = vi.spyOn(agent, 'cancel')
-      const stopped = ctx.parallel('workspace/session-stop', { sessionIds: [parent.id] })
+      const stopped = ctx.parallel('workspace/session-stop', { sessionIds: [parent.id], reason: 'archive' })
       expect(cancel).toHaveBeenCalledExactlyOnceWith({ kind: 'parent' })
       // The gated model response ignores cancellation; the stop resolves once the leaf's turn ends and it is disposed.
       releaseLeaf.resolve(undefined)
@@ -2810,7 +2810,7 @@ describe('continuable durability and teardown', () => {
       let drainResolved = false
       const scoped = scope === 'drain'
         ? ctx.subagents.drainDescendants([parent])
-        : ctx.parallel('workspace/session-stop', { sessionIds: [parent.id] })
+        : ctx.parallel('workspace/session-stop', { sessionIds: [parent.id], reason: 'archive' })
       const drained = scoped.then(() => {
         drainResolved = true
       })

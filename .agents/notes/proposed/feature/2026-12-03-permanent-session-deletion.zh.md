@@ -18,7 +18,7 @@ GUI 在会话菜单中提供"删除"项。删除是永久的，范围包括会�
 
 **步骤。** 注册表检查 root 和后端，计算删除集合。然后：
 
-1. 归档的停止事件 `workspace/session-stop` 以全部成员派发一次：提供方停止成员的工作，live Agent 的持有方 drain 子代理并 dispose，所有者记下清理所需的内容，等待上限为 `deleteReleaseTimeoutMs`（默认 3 秒）；超时抛出 `WorkspaceSessionReleaseTimeoutError`。
+1. 共用的停止事件 `workspace/session-stop` 以全部成员和 `reason: 'delete'` 派发一次：提供方停止成员的工作，live Agent 的持有方 drain 子代理并 dispose，所有者记下清理所需的内容，等待上限为 `deleteReleaseTimeoutMs`（默认 3 秒）；超时抛出 `WorkspaceSessionReleaseTimeoutError`。带 `stopActivity` 的归档以 `reason: 'archive'` 派发同一事件，并保留其 Agent 供会话恢复。
 2. 注册表为每个成员取得持久化删除预留（跨进程写锁）；成员仍被其他进程占用时抛出 `SessionAlreadyOwnedError`。两种拒绝都不写注册表状态就结束删除。
 3. 预留按后代优先的顺序删除已存储的历史；JSONL 后端先重命名会话目录再删除。
 4. 删除成功或出错之后，已删除的成员离开 header 索引、所在 Workspace 的记账以及归档和置顶集合，仍然存在的成员保留注册表状态。
@@ -40,7 +40,7 @@ GUI 在会话菜单中提供"删除"项。删除是永久的，范围包括会�
 
 **在内存中阻塞准入。** 删除期间在内存中保存成员集合，可以在释放窗口内拒绝 fork 和恢复，但它只覆盖本进程，还会在归档集合之外再增加一个准入来源。这个窗口只有几秒，不值得增加这份状态。
 
-**删除不使用归档的停止事件。** 删除可以只 dispose Agent 而不派发 `workspace/session-stop`，这样删除失败时提醒得以保留。停止同时释放持有方对归档无害，因为所有者会按需恢复 Agent；Schedule 的停止也不发送变更通知，因此被删除的会话不会通知其他会话。删除失败会丢失它的提醒，而这些提醒本来就是用户选择删除的。
+**删除不使用归档的停止事件。** 删除可以只 dispose Agent 而不派发 `workspace/session-stop`，这样删除失败时提醒得以保留。共用停止事件只保留一条释放路径，但归档停止时释放持有方会与被取消回合的日志 flush 赛跑，并丢掉取消归档后要恢复的 Agent；停止事件的 `reason` 让只有删除释放持有方，归档停止则保留它们。Schedule 的停止不发送变更通知，因此被删除的会话不会通知其他会话。删除失败会丢失它的提醒，而这些提醒本来就是用户选择删除的。
 
 **释放之前探测写锁。** 只读探测无法区分本进程自己的 Agent 和其他进程。先释放本地持有方，再取得真正的预留，一步就能判定占用。
 

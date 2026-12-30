@@ -195,6 +195,7 @@ class FakeWorkspaces implements IWorkspaces {
   readonly list: MutableSource<WorkspaceSnapshot>
   readonly archiveCalls: SessionId[] = []
   readonly unarchiveCalls: SessionId[] = []
+  readonly deleteCalls: SessionId[] = []
   onArchive: IWorkspaces['archiveSession'] = async (sessionId) => {
     this.list.update(state => ({
       ...state,
@@ -208,6 +209,8 @@ class FakeWorkspaces implements IWorkspaces {
       archivedSessionIds: state.archivedSessionIds.filter(id => id !== sessionId),
     }))
   }
+
+  onDelete: IWorkspaces['deleteSession'] = async sessionId => [sessionId]
 
   readonly archiveAllSessions = vi.fn<IWorkspaces['archiveAllSessions']>(async () => [])
   readonly environments: MutableSource<readonly EnvironmentView[]>
@@ -242,6 +245,11 @@ class FakeWorkspaces implements IWorkspaces {
   unarchiveSession(sessionId: SessionId): Promise<void> {
     this.unarchiveCalls.push(sessionId)
     return this.onUnarchive(sessionId)
+  }
+
+  deleteSession(sessionId: SessionId): Promise<readonly SessionId[]> {
+    this.deleteCalls.push(sessionId)
+    return this.onDelete(sessionId)
   }
 
   pinSession(sessionId: SessionId): Promise<void> {
@@ -1897,6 +1905,28 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
     // With nothing selected the archive leaves the selection alone.
     await b.uiWorkspace.archiveAllSessions(wid('alpha'))
+  })
+
+  it('forwards permanent deletions and clears the selection only when its Session was deleted', async () => {
+    const b = bench()
+    b.uiWorkspace.openSession(sid('current'))
+
+    // Another Session's deletion leaves the current selection and its reference alone.
+    b.workspaces.onDelete = async sessionId => [sessionId]
+    await expect(b.uiWorkspace.deleteSession(sid('other'))).resolves.toEqual(['other'])
+    expect(b.workspaces.deleteCalls).toEqual(['other'])
+    expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+
+    // The deleted root and its descendants are returned; a current descendant also clears the selection.
+    b.workspaces.onDelete = async () => [sid('current'), sid('child')]
+    await expect(b.uiWorkspace.deleteSession(sid('current'))).resolves.toEqual(['current', 'child'])
+    expect(b.workspaces.deleteCalls).toEqual(['other', 'current'])
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+
+    const failure = new Error('delete rejected')
+    b.workspaces.onDelete = () => Promise.reject(failure)
+    await expect(b.uiWorkspace.deleteSession(sid('idle'))).rejects.toBe(failure)
+    expect(b.workspaces.deleteCalls).toEqual(['other', 'current', 'idle'])
   })
 
   it('forwards unarchive commands and preserves failures', async () => {

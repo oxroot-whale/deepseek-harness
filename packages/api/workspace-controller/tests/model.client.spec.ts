@@ -16,6 +16,8 @@ import type {
   WorkspaceCreateRequest,
   WorkspaceCreateValue,
   WorkspaceDeleteRequest,
+  WorkspaceDeleteSessionRequest,
+  WorkspaceDeleteSessionValue,
   WorkspaceDeleteValue,
   WorkspaceFollowFrame,
   WorkspaceInsertBeforeRequest,
@@ -112,6 +114,10 @@ class FakeWorkspaceRemote implements WorkspaceRemote {
 
   onDelete: (_request: WorkspaceDeleteRequest) => Promise<RemoteResult<WorkspaceDeleteValue>> = () =>
     Promise.resolve(remoteOk({ deleted: true }))
+  onDeleteSession: (
+    request: WorkspaceDeleteSessionRequest,
+  ) => Promise<RemoteResult<WorkspaceDeleteSessionValue>> = request =>
+    Promise.resolve(remoteOk({ deletedSessionIds: [request.sessionId] }))
   onInsertBefore: (
     request: WorkspaceInsertBeforeRequest,
   ) => Promise<RemoteResult<WorkspaceOrderValue>> = request =>
@@ -165,6 +171,11 @@ class FakeWorkspaceRemote implements WorkspaceRemote {
   delete(request: WorkspaceDeleteRequest): Promise<RemoteResult<WorkspaceDeleteValue>> {
     this.record('delete', request)
     return this.onDelete(request)
+  }
+
+  deleteSession(request: WorkspaceDeleteSessionRequest): Promise<RemoteResult<WorkspaceDeleteSessionValue>> {
+    this.record('deleteSession', request)
+    return this.onDeleteSession(request)
   }
 
   insertBefore(request: WorkspaceInsertBeforeRequest): Promise<RemoteResult<WorkspaceOrderValue>> {
@@ -571,6 +582,30 @@ describe('ClientWorkspaceModel', () => {
     await expect(model.archiveSession(sid('pinned'))).resolves.toMatchObject({ ok: true })
     expect(model.getSnapshot().archivedSessionIds).toEqual(['pinned'])
     expect(model.getSnapshot().pinnedSessionIds).toEqual(['kept'])
+  })
+
+  it('forwards a permanent Session deletion and returns the deleted ids unchanged', async () => {
+    const remote = new FakeWorkspaceRemote()
+    const model = modelFor(remote)
+    remote.onDeleteSession = () => Promise.resolve(remoteOk({
+      deletedSessionIds: [sid('root'), sid('child')],
+    }))
+    await expect(model.deleteSession(sid('root'))).resolves.toEqual({
+      ok: true,
+      value: { deletedSessionIds: [sid('root'), sid('child')] },
+    })
+    expect(remote.calls).toContainEqual({ method: 'deleteSession', request: { sessionId: 'root' } })
+
+    // A refusal stays a result branch and leaves the projection untouched.
+    const before = model.getSnapshot()
+    remote.onDeleteSession = () => Promise.resolve(workspaceError(
+      new RemoteError('workspace/session-delete-unsupported', 'cannot delete', { sessionId: sid('root') }),
+    ))
+    await expect(model.deleteSession(sid('root'))).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'workspace/session-delete-unsupported', details: { sessionId: 'root' } },
+    })
+    expect(model.getSnapshot()).toBe(before)
   })
 
   it('installs a Workspace archive echo, drops the archived pins, and ignores a superseded reply', async () => {

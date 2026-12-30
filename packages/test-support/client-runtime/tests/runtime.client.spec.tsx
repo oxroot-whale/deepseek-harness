@@ -907,9 +907,14 @@ describe('workspaces action face', () => {
     // Default unarchive mirrors it: the id leaves the same set.
     await ws.unarchiveSession('s0' as SessionId)
     expect(ws.list.getSnapshot().archivedSessionIds).toEqual(['s1'])
+    // Default permanent deletion removes the id from the list's archive set.
+    await expect(ws.deleteSession('s1' as SessionId)).resolves.toEqual(['s1'])
+    expect(ws.list.getSnapshot().archivedSessionIds).toEqual([])
+    // Restore the archived fixture the stubbed archive assertions below expect.
+    await ws.update((draft) => { draft.archivedSessionIds = ['s1'] as never })
     expect(ws.calls.map(c => c.method)).toEqual(
       ['create', 'create', 'rename', 'delete', 'insertBefore', 'insertSessionBefore',
-        'archiveSession', 'archiveSession', 'unarchiveSession'])
+        'archiveSession', 'archiveSession', 'unarchiveSession', 'deleteSession'])
 
     ws.stub('create', () => Promise.resolve({ workspaceId: 'ws-x', title: 'X', path: '/x', sessionIds: [] } as never))
     ws.stub('rename', () => Promise.resolve({ workspaceId: 'w1', title: 'S', path: '/s', sessionIds: [] } as never))
@@ -919,6 +924,7 @@ describe('workspaces action face', () => {
     ws.stub('insertSessionBefore', () => Promise.resolve({ workspaceId: 'w1', title: '', path: '', sessionIds: [] } as never))
     ws.stub('archiveSession', () => Promise.resolve())
     ws.stub('unarchiveSession', () => Promise.resolve())
+    ws.stub('deleteSession', () => Promise.resolve([]))
     expect((await ws.create({ path: '/y' })).title).toBe('X')
     expect((await ws.rename('w1' as WorkspaceId, 'z')).title).toBe('S')
     await ws.delete('w1' as WorkspaceId)
@@ -930,6 +936,7 @@ describe('workspaces action face', () => {
     expect(ws.list.getSnapshot().archivedSessionIds).toEqual(['s1'])
     await ws.unarchiveSession('s1' as SessionId)
     expect(ws.list.getSnapshot().archivedSessionIds).toEqual(['s1'])
+    await expect(ws.deleteSession('s1' as SessionId)).resolves.toEqual([])
     await runtime.dispose()
   })
 

@@ -33,18 +33,22 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ProjectionDefinition, ProjectionKeySelection, ProjectionStateMeta } from '@deepseek-ai/dsh-session-projection'
 import type { SessionProjectionSummaryExcluded } from '@deepseek-ai/dsh-session-projection/types'
 import Storage from '@deepseek-ai/dsh-storage'
+import type { StorageBackend } from '@deepseek-ai/dsh-storage'
 import {
   apply as storageJsonApply, Config as storageJsonConfig, inject as storageJsonInject, name as storageJsonName,
 } from '@deepseek-ai/dsh-storage-json'
 import {
   apply as storageDomainApply, Config as storageDomainConfig, inject as storageDomainInject, name as storageDomainName,
 } from '@deepseek-ai/dsh-storage-domain'
+import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
+import { MemoryMediaPool, MemoryStorageBackend } from '../../../storage/storage-domain/tests/helpers/memory-backend.ts'
 import SessionProjectionCache from '../src/index.ts'
 import { checkpointRecord, projectionCacheDomainSpec } from '../src/spec.ts'
 import type { CheckpointRecord } from '../src/spec.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import type {} from '@deepseek-ai/dsh-session-persistence'
+import type {} from '@deepseek-ai/dsh-workspace'
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 
@@ -184,6 +188,42 @@ async function harness(options: HarnessOptions = {}) {
   return { ctx, root, fiber, cache: ctx.sessionProjectionCache }
 }
 
+/** A harness over the library's in-memory storage backend, with optional failing record deletion. */
+async function memoryHarness(failDelete: boolean) {
+  const ctx = new Context()
+  contexts.push(ctx)
+  await ctx.plugin(Storage)
+  const inner = new MemoryStorageBackend(new MemoryMediaPool())
+  const backend: StorageBackend = {
+    kv: {
+      open: async (descriptor) => {
+        const unit = await inner.kv.open(descriptor)
+        return {
+          loadAll: () => unit.loadAll(),
+          putRecord: (table, key, value) => unit.putRecord(table, key, value),
+          deleteRecord: (table, key) => unit.deleteRecord(table, key),
+          deleteRecords: failDelete
+            ? () => Promise.reject(new Error('delete exploded'))
+            : (table, keys) => unit.deleteRecords(table, keys),
+          setGlobal: value => unit.setGlobal(value),
+          close: () => unit.close(),
+        }
+      },
+    },
+    close: () => inner.close(),
+  }
+  ctx.storage.backend.register('memory', backend)
+  const domain = new DomainFacility(ctx, { backend: 'memory', routes: {} })
+  ctx.storage.mount('domain', domain)
+  ctx.provide('storageDomain', domain)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.sessionProjections.register(marksUnit())
+  await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 100, writeIntervalMs: 60_000 })
+  return { ctx, cache: ctx.sessionProjectionCache }
+}
+
 const mark = (session: SessionInterface, marks: string[]): SessionEvent =>
   session.append('cache-test/mark', { marks })
 
@@ -210,10 +250,10 @@ function releasableSecondaryUnit(ctx: Context) {
 }
 
 /** Create a Session owned by its own fiber; disposing `owner` detaches it. */
-async function ownedSession(ctx: Context, id: SessionId) {
+async function ownedSession(ctx: Context, id: SessionId, meta?: { createdAt: number }) {
   let session: SessionInterface | undefined
   const owner = await ctx.plugin(Object.assign(async (inner: Context) => {
-    session = await createLiveSession(inner, { id })
+    session = await createLiveSession(inner, { id, ...meta === undefined ? {} : { meta } })
   }, { inject: ['sessions'] }))
   if (session === undefined) throw new Error('session was not created')
   return { session, owner }
@@ -500,6 +540,108 @@ describe('SessionProjectionCache write policy', () => {
     endTurn(session)
     await written
     expect((await storedRows(root, session.id))?.['cache-test/marks']?.val).toEqual({ marks: ['y'] })
+  })
+})
+
+describe('SessionProjectionCache permanent deletion', () => {
+  it('removes the stored checkpoint when its Session is permanently deleted', async () => {
+    const { ctx, root } = await harness()
+    const id = brandString<SessionId>('deleted')
+    const created = whenWritten(ctx, id)
+    const { session } = await ownedSession(ctx, id)
+    await created
+    mark(session, ['a'])
+    const ended = whenWritten(ctx, id)
+    endTurn(session)
+    await ended
+    expect(await storedRows(root, id)).toBeDefined()
+
+    await ctx.parallel('workspace/session-deleted', { sessionIds: [id] })
+
+    expect(await storedRecord(root, id)).toBeUndefined()
+    expect(cachedSnapshot(ctx, session.header)).toBeUndefined()
+  })
+
+  it('refuses a disposal write that settles while the Session deletion is deleting', async () => {
+    const { ctx, root, cache } = await harness()
+    const id = brandString<SessionId>('flushing-write')
+    const created = whenWritten(ctx, id)
+    const { session } = await ownedSession(ctx, id)
+    await created
+    const release = Promise.withResolvers<boolean>()
+    const flush = vi.spyOn(ctx.sessions, 'flush').mockImplementation(() => release.promise)
+    // The write has taken its snapshot and is waiting on the log flush when
+    // the deletion removes the record; resuming it must not write the row back.
+    const writing = cache.write(session)
+    expect(flush).toHaveBeenCalledWith(session)
+    await ctx.parallel('workspace/session-deleted', { sessionIds: [id] })
+    release.resolve(true)
+    await writing
+
+    expect(await storedRecord(root, id)).toBeUndefined()
+    expect(cachedSnapshot(ctx, session.header)).toBeUndefined()
+  })
+
+  it('refuses a detach write emitted after the Session was permanently deleted', async () => {
+    const { ctx, root } = await harness()
+    const id = brandString<SessionId>('late-detach')
+    const created = whenWritten(ctx, id)
+    const { session } = await ownedSession(ctx, id)
+    await created
+
+    await ctx.parallel('workspace/session-deleted', { sessionIds: [id] })
+    ctx.emit('session/disposed', session)
+
+    expect(await storedRecord(root, id)).toBeUndefined()
+    expect(cachedSnapshot(ctx, session.header)).toBeUndefined()
+  })
+
+  it('lets a new Session with the same id checkpoint again after the deletion', async () => {
+    const { ctx, root } = await harness()
+    const id = brandString<SessionId>('recreated-after-delete')
+    const created = whenWritten(ctx, id)
+    const first = await ownedSession(ctx, id, { createdAt: 1 })
+    await created
+    mark(first.session, ['old'])
+    const oldEnded = whenWritten(ctx, id)
+    endTurn(first.session)
+    await oldEnded
+    await ctx.parallel('workspace/session-deleted', { sessionIds: [id] })
+    await first.owner.dispose()
+    expect(await storedRecord(root, id)).toBeUndefined()
+
+    const createdAgain = whenWritten(ctx, id)
+    const second = await ownedSession(ctx, id, { createdAt: 2 })
+    await createdAgain
+    mark(second.session, ['new'])
+    const newEnded = whenWritten(ctx, id)
+    const end = endTurn(second.session)
+    await newEnded
+
+    expect(await storedRows(root, id)).toEqual({
+      'cache-test/marks': { ver: 1, seq: end.seq, val: { marks: ['new'] } },
+    })
+  })
+
+  it('contains a checkpoint deletion failure: logs a warning and keeps the deletion event resolved', async () => {
+    const { ctx, cache } = await memoryHarness(true)
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    const id = brandString<SessionId>('delete-fails')
+    const created = whenWritten(ctx, id)
+    const session = await createLiveSession(ctx, { id })
+    await created
+
+    await ctx.parallel('workspace/session-deleted', { sessionIds: [id] })
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('deleting checkpoints for [delete-fails] failed'))
+    // The failed delete keeps the stale record until storage recovers, while
+    // the deleted mark still refuses the disposed Session's late write.
+    expect(cache.checkpointRowsForHeader(session.header)).toEqual({
+      'cache-test/marks': { ver: 1, seq: -1, val: null },
+    })
+    ctx.emit('session/disposed', session)
+    expect(cache.checkpointRowsForHeader(session.header)).toEqual({
+      'cache-test/marks': { ver: 1, seq: -1, val: null },
+    })
   })
 })
 

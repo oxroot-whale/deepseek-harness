@@ -11,6 +11,7 @@ import { Remote, RemoteError, TypertRemoteService, principalOf } from '@deepseek
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-api-remote-access'
+import type {} from '@deepseek-ai/dsh-workspace'
 import {
   ApiSessionAgentController,
   type ApiSessionAgentResult,
@@ -171,6 +172,17 @@ export class SessionController extends TypertRemoteService {
     })
     ctx.on('session/disposed', (session) => {
       ctx.emit('api-session/removed', session.id)
+    })
+    // A permanent deletion can remove stored Sessions that were never live in
+    // this process, so announce every confirmed member as removed.
+    ctx.on('workspace/session-deleted', ({ sessionIds }) => {
+      for (const sessionId of sessionIds) ctx.emit('api-session/removed', sessionId)
+    })
+    // A deletion stop must release this controller's live handles before it
+    // takes each Session's write lock; an archive stop leaves its Agent for
+    // the Session to resume on demand.
+    ctx.on('workspace/session-stop', async ({ sessionIds, reason }) => {
+      if (reason === 'delete') await this.agents.releaseSessions(sessionIds)
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
       if (ctx.sessions.get(agent.id) === agent.session) {

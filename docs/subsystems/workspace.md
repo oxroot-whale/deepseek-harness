@@ -298,7 +298,7 @@ interface SessionActivity {
 }
 ```
 
-`SessionActivityItem` carries the family-specific `id` (a session, job, or schedule id) and an optional display `label`. `archiveSession(sessionId)` asks the waterfall once, after the existence check, and rejects a non-empty answer with `WorkspaceActiveSessionError` (`sessionId`, `activity`) without writing; the controller maps it to the `workspace/session-active` error, whose details carry the same two fields. `archiveSession(sessionId, { stopActivity: true })` — the `ArchiveSessionOptions` field the transport request exposes as `stopActivity` — skips the check, writes the archive, then dispatches `workspace/session-stop`; a rejecting provider is logged and the archive stays, and the stopped work is never awaited to settlement. An already archived id neither asks nor stops. The shipped providers, what they stop, and the `agent/pre-step` gate that keeps an archived Session from running a model step are documented with the [registry package](../../packages/workspace/workspace/README.md#api-behavior).
+`SessionActivityItem` carries the family-specific `id` (a session, job, or schedule id) and an optional display `label`. `archiveSession(sessionId)` asks the waterfall once, after the existence check, and rejects a non-empty answer with `WorkspaceActiveSessionError` (`sessionId`, `activity`) without writing; the controller maps it to the `workspace/session-active` error, whose details carry the same two fields. `archiveSession(sessionId, { stopActivity: true })` — the `ArchiveSessionOptions` field the transport request exposes as `stopActivity` — skips the check, writes the archive, then dispatches `workspace/session-stop` with `reason: 'archive'`; a rejecting provider is logged and the archive stays, and the stopped work is never awaited to settlement. An already archived id neither asks nor stops. The shipped providers, what they stop, and the `agent/pre-step` gate that keeps an archived Session from running a model step are documented with the [registry package](../../packages/workspace/workspace/README.md#api-behavior).
 
 `archiveAllSessions(workspaceId)` archives every unarchived Session a Workspace accounts in one durable write and drops their pins; the Workspace, its accounting slots, and already archived members stay unchanged, so each Session can be restored individually. It asks the waterfall once per candidate and, when any candidate is active, rejects with `WorkspaceActiveSessionsError` (`workspaceId`, `sessions`, each entry carrying `sessionId` and `activity`) without writing; the controller maps it to `workspace/sessions-active`. It never stops work. It resolves the newly archived ids in Workspace order, an empty list when none remained, or `undefined` for an unknown Workspace, which the controller reports as `workspace/not-found`. Deleting the Workspace afterwards leaves the archive set unchanged, so those Sessions stay hidden from the default list under Ungrouped.
 
@@ -308,7 +308,7 @@ interface SessionActivity {
 `deleteSession(sessionId)` permanently deletes a Session together with its subagent and side-conversation descendants and resolves the deleted ids, root first. The [deletion set](session.md#session-deletion-set) is computed once from the stored and live headers. Deletions run one at a time on a chain of their own; only the final registry update enters the registry write queue, so archive and pin calls for other Sessions do not wait for a deletion. The registry writes no state while a deletion runs, so admission gates do not block its members.
 
 1. **Checks.** The root must be known (`WorkspaceUnknownSessionError`) and must not be a subagent whose creator still exists (`WorkspaceSessionDeleteOriginError`); session persistence must report `capabilities().delete` (`WorkspaceSessionDeleteUnsupportedError`). Nothing is written.
-2. **Stop.** `workspace/session-stop` (parallel), the archive stop event, is dispatched once with every member. Each provider stops the members' work, and each holder of a live Agent in the set releases it: drain its subagent descendants and dispose it, which stops the turn, cancels owned background work, and closes the write handle. An owner that needs its data or the Session logs to clean up records them now. The registry waits up to `deleteReleaseTimeoutMs` (default 3000); a timeout fails the deletion with `WorkspaceSessionReleaseTimeoutError` without changing registry state, while the listeners continue in the background.
+2. **Stop.** `workspace/session-stop` (parallel) is dispatched once with every member and `reason: 'delete'`. Each provider stops the members' work, and each holder of a live Agent in the set releases it: drain its subagent descendants and dispose it, which stops the turn, cancels owned background work, and closes the write handle. An owner that needs its data or the Session logs to clean up records them now. The registry waits up to `deleteReleaseTimeoutMs` (default 3000); a timeout fails the deletion with `WorkspaceSessionReleaseTimeoutError` without changing registry state, while the listeners continue in the background.
 3. **Reservation.** The registry takes a [deletion reservation](persistence.md#session-deletion) for every member and holds it until removal ends. A member that another process still owns, including one this process failed to release or resumed after its release, throws `SessionAlreadyOwnedError`; any reservation already taken is released and the deletion fails without writing registry state.
 4. **Removal.** Each reservation deletes its stored history, descendants first, so a failed child leaves the root as the retry entry.
 5. **Registry update.** Inside the registry queue, after success or a removal failure: members that no longer exist leave the header index, every Workspace account, and the archive and pin sets; members that still exist keep their registry state. When some member survives, the call rejects with `WorkspaceSessionDeleteFailedError`, whose `remainingSessionIds` lists the survivors.
@@ -318,7 +318,7 @@ Listener failures in step 2 are logged and do not fail the deletion; a holder th
 
 ## Consumers
 
-[`dsh-workspace-controller`](../../packages/api/workspace-controller) serves workspace CRUD and the environment resource write to GUI clients over `ctx.workspaceRegistry`, and [`dsh-session-controller`](../../packages/api/session-controller) performs the create-session-then-attach flow above. [dsh-agent-instructions](../../packages/context/agent-instructions) is **not** a consumer despite the name: it discovers AGENTS.md-style instruction files under an agent's own cwd and never touches `ctx.workspaceRegistry` — the shared word refers to the user's working directory, not to this registry's entities.
+[`dsh-workspace-controller`](../../packages/api/workspace-controller) serves workspace CRUD, the environment resource write, and permanent Session deletion to GUI clients over `ctx.workspaceRegistry`, and [`dsh-session-controller`](../../packages/api/session-controller) performs the create-session-then-attach flow above. [dsh-agent-instructions](../../packages/context/agent-instructions) is **not** a consumer despite the name: it discovers AGENTS.md-style instruction files under an agent's own cwd and never touches `ctx.workspaceRegistry` — the shared word refers to the user's working directory, not to this registry's entities.
 
 ## Desktop file actions
 
@@ -663,6 +663,21 @@ Host service backing the generated `ctx.remote.workspace` namespace.
  * @returns the complete resulting pin set, most recently pinned first.
  */
 @Remote('unpinSession') unpinSession(request: WorkspaceUnpinSessionRequest): Promise<WorkspacePinValue>
+
+/**
+ * Permanently delete one Session together with its subagent and
+ * side-conversation descendants, removing their stored history and every
+ * registry reference. Refused without a write as `session/not-found` for an
+ * unknown root, `workspace/session-delete-origin` for a subagent whose
+ * creator still exists, `workspace/session-delete-unsupported` when session
+ * persistence cannot delete, `workspace/session-release-timeout` when the
+ * release wait elapses, or `workspace/session-owned` when another process
+ * holds a member's write lock; a failure after removal starts is
+ * `workspace/session-delete-failed` with the members that still exist.
+ * @param request - Session identity to delete.
+ * @returns the deleted Session ids, root first.
+ */
+@Remote('deleteSession') deleteSession(request: WorkspaceDeleteSessionRequest): Promise<WorkspaceDeleteSessionValue>
 
 /**
  * Stream a complete Workspace baseline followed by ordered increments. A
@@ -1046,22 +1061,23 @@ Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/w
 
 #### `workspace/session-stop` — parallel
 
-Stop the work of Sessions and release their holders. Dispatched for the Session that an archive with `stopActivity` made durable, and for every member of a permanent deletion before any write lock is taken; a listener handles both the same way. Each provider stops its own families: cancelling a turn, disposing subagent descendants, killing owned jobs, or removing active schedules. A holder of an Agent for a Session disposes it, which closes the write handle, and an owner that needs a Session's log for later clean-up reads it now. An archive logs a rejection without undoing the archive and does not bound the wait; a deletion waits up to `deleteReleaseTimeoutMs`, logs a rejection, and fails when a holder is still open.
+Stop the work of Sessions and release their holders. Dispatched with `reason: 'archive'` for the Session that an archive with `stopActivity` made durable, and with `reason: 'delete'` for every member of a permanent deletion before any write lock is taken. Each provider stops its own families: cancelling a turn, disposing subagent descendants, killing owned jobs, or removing active schedules. A holder of an Agent for a Session disposes it on `delete`, which closes the write handle; on `archive` the Agent stays available for the Session to resume on demand. An owner that needs a Session's log for later clean-up reads it now. An archive logs a rejection without undoing the archive and does not bound the wait; a deletion waits up to `deleteReleaseTimeoutMs`, logs a rejection, and fails when a holder is still open.
 
 ```ts cordis-catalog
 /**
- * Stop the work of Sessions and release their holders. Dispatched for the
- * Session that an archive with `stopActivity` made durable, and for every
- * member of a permanent deletion before any write lock is taken; a
- * listener handles both the same way. Each provider stops its own
- * families: cancelling a turn, disposing subagent descendants, killing
- * owned jobs, or removing active schedules. A holder of an Agent for a
- * Session disposes it, which closes the write handle, and an owner that
- * needs a Session's log for later clean-up reads it now. An archive logs
- * a rejection without undoing the archive and does not bound the wait; a
- * deletion waits up to `deleteReleaseTimeoutMs`, logs a rejection, and
- * fails when a holder is still open.
- * @param request - the Sessions to stop.
+ * Stop the work of Sessions and release their holders. Dispatched with
+ * `reason: 'archive'` for the Session that an archive with `stopActivity`
+ * made durable, and with `reason: 'delete'` for every member of a
+ * permanent deletion before any write lock is taken. Each provider stops
+ * its own families: cancelling a turn, disposing subagent descendants,
+ * killing owned jobs, or removing active schedules. A holder of an Agent
+ * for a Session disposes it on `delete`, which closes the write handle; on
+ * `archive` the Agent stays available for the Session to resume on
+ * demand. An owner that needs a Session's log for later clean-up reads it
+ * now. An archive logs a rejection without undoing the archive and does
+ * not bound the wait; a deletion waits up to `deleteReleaseTimeoutMs`,
+ * logs a rejection, and fails when a holder is still open.
+ * @param request - the Sessions to stop and why.
  * @mode parallel
  */
 'workspace/session-stop'(request: SessionStopRequest): Promise<void> | void

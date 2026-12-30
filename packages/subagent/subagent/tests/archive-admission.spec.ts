@@ -73,7 +73,7 @@ function ask(ctx: Context, sessionId: SessionId): Promise<readonly SessionActivi
 }
 
 function stop(ctx: Context, ...sessionIds: SessionId[]): Promise<void> {
-  return ctx.parallel('workspace/session-stop', { sessionIds })
+  return ctx.parallel('workspace/session-stop', { sessionIds, reason: 'archive' })
 }
 
 function proposed(ctx: Context, agent: Agent) {

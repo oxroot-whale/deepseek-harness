@@ -192,6 +192,52 @@ describe('SessionController facade', () => {
     await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined })
   })
 
+  it('announces permanently deleted Sessions as removed for each gone id', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    await mountAgentLoopTestHarness(ctx)
+    const gateway: Partial<TypertGatewayService> = { getPendingRemoteEvents: () => [] }
+    ctx.provide('typertGateway', gateway as TypertGatewayService)
+    await createSessionTestController(ctx, defaults)
+    const removed = vi.fn()
+    ctx.on('api-session/removed', removed)
+    const root = brandString<SessionId>('deleted-root')
+    const child = brandString<SessionId>('deleted-child')
+
+    ctx.emit('workspace/session-deleted', { sessionIds: [root, child] })
+    expect(removed.mock.calls).toEqual([[root], [child]])
+    // Repeated announcements are idempotent for consumers.
+    ctx.emit('workspace/session-deleted', { sessionIds: [child] })
+    expect(removed.mock.calls).toEqual([[root], [child], [child]])
+  })
+
+  it('releases controller-owned live Agents on workspace/session-stop and leaves unowned ones', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    await mountAgentLoopTestHarness(ctx)
+    await mountTestPersistence(ctx)
+    const controller = await createSessionTestController(ctx, defaults)
+    const created = await controller.create({ cwd: '/tmp' })
+    expect(created.sessionId).toBeDefined()
+    expect(ctx.agents.get(created.sessionId)).toBeDefined()
+
+    const unownedId = brandString<SessionId>('unowned-live-agent')
+    const session = await createLiveSession(ctx, { id: unownedId, meta: { cwd: '/tmp' } })
+    await registerTestAgent(ctx, { id: session.id, session, status: 'idle', ctx } as Agent)
+
+    // An archive stop leaves the owned Agent available for the archived Session.
+    await ctx.parallel('workspace/session-stop', { sessionIds: [created.sessionId], reason: 'archive' })
+    expect(ctx.agents.get(created.sessionId)).toBeDefined()
+
+    // A deletion stop releases it, while an Agent owned by another holder stays.
+    await ctx.parallel('workspace/session-stop', { sessionIds: [created.sessionId, unownedId], reason: 'delete' })
+
+    expect(ctx.agents.get(created.sessionId)).toBeUndefined()
+    expect(ctx.agents.get(unownedId)).toBeDefined()
+  })
+
   it.each(['success', 'domain-error', 'throw'] as const)(
     'promotes a prepared follow observation in the background: %s',
     async (outcome) => {

@@ -117,7 +117,7 @@ function relativePath(value: string): boolean {
  * Creates retained Git worktrees under the mounted filesystem and sandbox
  * providers, moves Sessions into and out of them, records each creation and
  * entry in the Session log, and reclaims a clean, unreferenced checkout when
- * the Session that created it is archived. It also keeps the worktree a
+ * the Session that created it is archived or permanently deleted. It also keeps the worktree a
  * Session requests before it starts: the request is a log record, the
  * worktree is created while the Session's first message waits or at its first
  * step proposal, and a message waits again while that worktree is gone. A
@@ -210,8 +210,9 @@ export class WorktreeService extends Service {
     }, 'worktree: drain Session worktree operations before releasing their state')
     // Git in a worktree writes the repository's Git directory, outside the Session's workspace root.
     await this.ctx.plugin(sandboxPolicyGit)
-    // Reclamation needs the Workspace archive events and the Session corpus; without
-    // them the service only creates and restores, as a headless profile composes it.
+    // Reclamation needs the Workspace archive and deletion events and the Session
+    // corpus; without them the service only creates and restores, as a headless
+    // profile composes it.
     this.ctx.inject(['workspaceRegistry', 'sessionQuery', 'sessions', 'workingDirectory'], (scope) => {
       const reclamation = new WorktreeReclamation(scope, {
         retainOnArchive: () => this.config.retainOnArchive.get(),

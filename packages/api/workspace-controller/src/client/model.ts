@@ -18,6 +18,8 @@ import type {
   WorkspaceBaseline,
   WorkspaceCreateRequest,
   WorkspaceCreateValue,
+  WorkspaceDeleteSessionRequest,
+  WorkspaceDeleteSessionValue,
   WorkspaceDeleteValue,
   WorkspaceInsertSessionBeforeRequest,
   WorkspaceOrderValue,
@@ -332,6 +334,17 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
       this.installPinned(result.value.pinnedSessionIds)
     }
     return result
+  }
+
+  /**
+   * Permanently delete a Session together with its descendants through the Host.
+   * @param sessionId - Session to delete.
+   * @returns generated Remote result; the deleted ids are root first.
+   */
+  async deleteSession(
+    sessionId: WorkspaceDeleteSessionRequest['sessionId'],
+  ): Promise<RemoteResult<WorkspaceDeleteSessionValue>> {
+    return this.remote.deleteSession({ sessionId })
   }
 
   /**

@@ -13,8 +13,13 @@ import {
   WorkspaceArchivedSessionPinError,
   WorkspaceMoveInvalidError,
   WorkspaceOrderInvalidError,
+  WorkspaceSessionDeleteFailedError,
+  WorkspaceSessionDeleteOriginError,
+  WorkspaceSessionDeleteUnsupportedError,
+  WorkspaceSessionReleaseTimeoutError,
   WorkspaceUnknownSessionError,
 } from '@deepseek-ai/dsh-workspace'
+import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence'
 import { errorMessage } from '@deepseek-ai/dsh-error'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import { environmentView, workspaceView } from './feed.ts'
@@ -30,6 +35,8 @@ import type {
   WorkspaceCreateRequest,
   WorkspaceCreateValue,
   WorkspaceDeleteRequest,
+  WorkspaceDeleteSessionRequest,
+  WorkspaceDeleteSessionValue,
   WorkspaceDeleteValue,
   WorkspaceInsertBeforeRequest,
   WorkspaceInsertSessionBeforeRequest,
@@ -302,6 +309,70 @@ export class WorkspaceCommands {
   async unpinSession(request: WorkspaceUnpinSessionRequest): Promise<WorkspacePinValue> {
     await this.ctx.workspaceRegistry.unpinSession(request.sessionId)
     return { pinnedSessionIds: [...this.ctx.workspaceRegistry.pinnedSessionIds] }
+  }
+
+  /**
+   * Permanently delete one Session together with its subagent and
+   * side-conversation descendants, mapping the registry's expected refusals
+   * to stable Remote failures and propagating unexpected failures unchanged.
+   * @param request - Session identity to delete.
+   * @returns the deleted Session ids, root first.
+   */
+  async deleteSession(request: WorkspaceDeleteSessionRequest): Promise<WorkspaceDeleteSessionValue> {
+    try {
+      const deletedSessionIds = await this.ctx.workspaceRegistry.deleteSession(request.sessionId)
+      return { deletedSessionIds: [...deletedSessionIds] }
+    } catch (error) {
+      if (error instanceof WorkspaceUnknownSessionError) {
+        throw new RemoteError(
+          'session/not-found',
+          error.message,
+          { sessionId: request.sessionId },
+          { cause: error },
+        )
+      }
+      if (error instanceof WorkspaceSessionDeleteOriginError) {
+        throw new RemoteError(
+          'workspace/session-delete-origin',
+          error.message,
+          { sessionId: error.sessionId },
+          { cause: error },
+        )
+      }
+      if (error instanceof WorkspaceSessionDeleteUnsupportedError) {
+        throw new RemoteError(
+          'workspace/session-delete-unsupported',
+          error.message,
+          { sessionId: error.sessionId },
+          { cause: error },
+        )
+      }
+      if (error instanceof WorkspaceSessionReleaseTimeoutError) {
+        throw new RemoteError(
+          'workspace/session-release-timeout',
+          error.message,
+          { sessionId: error.sessionId, sessionIds: error.sessionIds, timeoutMs: error.timeoutMs },
+          { cause: error },
+        )
+      }
+      if (error instanceof SessionAlreadyOwnedError) {
+        throw new RemoteError(
+          'workspace/session-owned',
+          error.message,
+          { sessionId: error.sessionId },
+          { cause: error },
+        )
+      }
+      if (error instanceof WorkspaceSessionDeleteFailedError) {
+        throw new RemoteError(
+          'workspace/session-delete-failed',
+          error.message,
+          { sessionId: error.sessionId, remainingSessionIds: error.remainingSessionIds },
+          { cause: error },
+        )
+      }
+      throw error
+    }
   }
 
   private requireWorkspace(workspaceId: WorkspaceId): Workspace {

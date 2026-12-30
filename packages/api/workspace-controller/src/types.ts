@@ -71,6 +71,29 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
         readonly activity: readonly SessionActivity[]
       }[]
     }
+    /** The Session is a subagent whose creator still exists, so it is deleted only with that creator. */
+    'workspace/session-delete-origin': { readonly sessionId: SessionId }
+    /** Session persistence cannot delete Sessions, so the deletion wrote nothing. */
+    'workspace/session-delete-unsupported': { readonly sessionId: SessionId }
+    /**
+     * Releasing the deletion set's live holders did not finish in time. The
+     * release keeps running and nothing was written, so a retry can succeed.
+     */
+    'workspace/session-release-timeout': {
+      readonly sessionId: SessionId
+      readonly sessionIds: readonly SessionId[]
+      readonly timeoutMs: number
+    }
+    /** Another process holds the write lock of a Session in the deletion set. */
+    'workspace/session-owned': { readonly sessionId: SessionId }
+    /**
+     * Deleting stored history or removing registry references failed;
+     * `remainingSessionIds` names the members that still exist.
+     */
+    'workspace/session-delete-failed': {
+      readonly sessionId: SessionId
+      readonly remainingSessionIds: readonly SessionId[]
+    }
     /** The Session or its anchor is not in the Workspace's manual order. */
     'workspace/move-invalid': {
       readonly workspaceId: WorkspaceId
@@ -200,6 +223,17 @@ export interface WorkspaceArchiveAllSessionsRequest {
 export interface WorkspaceArchiveAllSessionsValue extends WorkspaceArchiveValue {
   /** Sessions this call archived, in Workspace order; empty when every member was already archived. */
   readonly newlyArchivedSessionIds: readonly SessionId[]
+}
+
+/** Session requested for permanent deletion with its subagent and side-conversation descendants. */
+export interface WorkspaceDeleteSessionRequest {
+  readonly sessionId: SessionId
+}
+
+/** Receipt after one permanent Session deletion. */
+export interface WorkspaceDeleteSessionValue {
+  /** Every deleted Session id, root first. */
+  readonly deletedSessionIds: readonly SessionId[]
 }
 
 /** Session requested for pinning ahead of unpinned Sessions on grouping surfaces. */

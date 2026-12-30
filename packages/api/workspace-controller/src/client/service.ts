@@ -175,6 +175,16 @@ export interface IWorkspaces {
    */
   unpinSession(sessionId: SessionId): Promise<void>
   /**
+   * Permanently delete a Session with its subagent and side-conversation
+   * descendants, removing their stored history and Workspace references.
+   * @param sessionId - Session to delete.
+   * @returns every deleted Session id, root first.
+   * @throws {WorkspaceCommandError} when the Host refuses; `rpcError.code` is
+   *   the stable refusal (`session/not-found`, the `workspace/session-*`
+   *   deletion codes, or a folded carrier failure).
+   */
+  deleteSession(sessionId: SessionId): Promise<readonly SessionId[]>
+  /**
    * Move a Session within one Workspace account.
    * @param workspaceId - owning Workspace.
    * @param sessionId - Session to move.
@@ -273,6 +283,12 @@ export class WorkspaceController extends Service implements IWorkspaces {
   async unpinSession(sessionId: SessionId): Promise<void> {
     const result = await this.model.unpinSession(sessionId)
     if (!result.ok) throw commandError('session unpin', result.error)
+  }
+
+  async deleteSession(sessionId: SessionId): Promise<readonly SessionId[]> {
+    const result = await this.model.deleteSession(sessionId)
+    if (!result.ok) throw commandError('session delete', result.error)
+    return result.value.deletedSessionIds
   }
 
   async insertSessionBefore(

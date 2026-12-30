@@ -18,6 +18,7 @@ import type {
 } from '@deepseek-ai/dsh-session'
 import type { ReadonlySessionData, SessionStoredStateRows } from '@deepseek-ai/dsh-session-data'
 import type { KvTable } from '@deepseek-ai/dsh-storage-domain'
+import type {} from '@deepseek-ai/dsh-workspace'
 import { projectionCacheDomainSpec } from './spec.ts'
 import type { CheckpointIdentity, CheckpointRecord } from './spec.ts'
 
@@ -104,7 +105,9 @@ interface DirtyState {
  * session creation, `turn/end`, and session disposal (the live-to-cold
  * moment) — and serves the stored rows of a session id to the `sessionData`
  * provider. Every durable write is fail-soft:
- * failures log a warning and the cache self-heals on the next write.
+ * failures log a warning and the cache self-heals on the next write. Permanent
+ * Session deletion removes the record and refuses writes belonging to the
+ * deleted Session, including a disposal write that settles afterwards.
  */
 export class SessionProjectionCache extends Service {
   static inject = ['storageDomain', 'sessionData', 'sessions']
@@ -113,6 +116,12 @@ export class SessionProjectionCache extends Service {
 
   private table?: KvTable<SessionId, CheckpointRecord>
   private readonly dirty = new Map<Session, DirtyState>()
+  /**
+   * Ids of permanently deleted Sessions whose records must not be re-created
+   * by a late write of the disposed Session. A new Session with the same id
+   * clears the mark at creation.
+   */
+  private readonly deleted = new Set<SessionId>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'sessionProjectionCache')
@@ -198,6 +207,7 @@ export class SessionProjectionCache extends Service {
    * @returns resolution after durability and event emission.
    */
   async write(session: Session): Promise<void> {
+    if (!this.canWrite(session)) return
     const snapshot = session.readonlyView().getStates()
     const rows: Record<string, { ver: number; seq: SessionSeqCursor; val: unknown }> = {}
     for (const [key, meta] of Object.entries(snapshot.meta)) {
@@ -214,6 +224,9 @@ export class SessionProjectionCache extends Service {
     // already gone; persistence's own retirement drain covers that path and
     // any residual overreach is caught by the cold read's anchored floor.
     if (this.ctx.sessions.get(session.id) === session) await this.ctx.sessions.flush(session)
+    // A permanent deletion or another Session lifecycle may have replaced the
+    // id while the flush waited; the record must not land over the newer state.
+    if (!this.canWrite(session)) return
     await this.put(
       session.id,
       identityOf(session.header, session.inheritedEventCount),
@@ -250,6 +263,7 @@ export class SessionProjectionCache extends Service {
     // the store, would leave the seed-derived values (the title) unreadable
     // on the cold list. The creation write captures the seed-derived cut.
     this.ctx.on('session/created', (session: Session) => {
+      this.deleted.delete(session.id)
       void this.flushSoft(session, 'create')
     })
 
@@ -261,6 +275,16 @@ export class SessionProjectionCache extends Service {
       void this.flushSoft(session, 'detach')
       this.markClean(session)
       this.dirty.delete(session)
+    })
+
+    // Permanent deletion removes the record after every write already queued
+    // on the domain chain, and marks the id synchronously before the first
+    // await so a disposal write that starts later, or resumes from its flush
+    // wait, is refused by `canWrite`. The write check and the domain call are
+    // synchronous, so a write cannot slip between them.
+    this.ctx.on('workspace/session-deleted', async ({ sessionIds }) => {
+      for (const id of sessionIds) this.deleted.add(id)
+      await this.deleteCheckpoints(sessionIds)
     })
 
     // With the plugin (their sessions outlive the cache): clear pending
@@ -286,6 +310,29 @@ export class SessionProjectionCache extends Service {
       await this.write(session)
     } catch (error) {
       this.ctx.logger.warn(`session projection cache: ${trigger} write for "${session.id}" failed (cache stays stale): ${String(error)}`)
+    }
+  }
+
+  /**
+   * Whether `session` may still replace its stored record. A permanently
+   * deleted id is refused until a new Session with that id is created; a live
+   * Session with the same id always wins over a detaching older Session.
+   */
+  private canWrite(session: Session): boolean {
+    if (this.deleted.has(session.id)) return false
+    const live = this.ctx.sessions.get(session.id)
+    return live === undefined || live === session
+  }
+
+  /** Delete the records of permanently deleted Sessions; a failure logs and leaves the stale record in place. */
+  private async deleteCheckpoints(sessionIds: readonly SessionId[]): Promise<void> {
+    if (sessionIds.length === 0) return
+    try {
+      await this.requireTable().deleteMany(sessionIds)
+    } catch (error: unknown) {
+      this.ctx.logger.warn(
+        `session projection cache: deleting checkpoints for [${sessionIds.join(', ')}] failed: ${String(error)}`,
+      )
     }
   }
 
